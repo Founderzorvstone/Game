@@ -1,0 +1,599 @@
+using UnityEngine;
+using UnityEngine.UI;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+
+/// <summary>
+/// Single-file endless-runner starter:
+/// - Player controls (swipe & keyboard)
+/// - Lane system (3 lanes)
+/// - Jump / Slide
+/// - Spawner for obstacles & coins (with fallback primitives)
+/// - Coin pickup and scoring
+/// - Audio hooks (assign clips in inspector)
+/// - Simple UI wiring (assign in inspector or auto-create)
+/// - Camera follow
+/// - Includes PrivacyPolicy & Terms text constants (copy to files if needed)
+/// 
+/// Put this script on an empty GameObject called "GameRoot" OR on the Player.
+/// Recommended: Create Player GameObject with CharacterController and tag "Player".
+/// </summary>
+public class ZorvstoneRunner : MonoBehaviour
+{
+    // -------------------------
+    // === Player settings ===
+    // -------------------------
+    [Header("Player (CharacterController)")]
+    public CharacterController playerController; // assign Player's CharacterController
+    public Transform playerTransform;            // assign Player transform (optional)
+    public float forwardSpeed = 8f;
+    public float speedIncreasePerMinute = 6f; // increases over time
+    public float laneDistance = 3f; // spacing between lanes
+    public float laneChangeSpeed = 10f;
+    public float jumpForce = 10f;
+    public float gravity = -25f;
+    public float slideDuration = 0.9f;
+
+    // swipe detection
+    [Header("Input")]
+    public float minSwipeDistPixels = 50f;
+
+    // -------------------------
+    // === Spawner & prefabs ===
+    // -------------------------
+    [Header("Spawning")]
+    public GameObject obstaclePrefab; // optional (assign model), fallback: cube
+    public GameObject coinPrefab;     // optional (assign model), fallback: sphere
+    public Transform spawnRoot;       // optional transform used as offset source
+    public float spawnInterval = 1.2f;
+    public float spawnDistanceAhead = 40f;
+
+    // -------------------------
+    // === UI ===
+    // -------------------------
+    [Header("UI (optional assign)")]
+    public Canvas uiCanvas;
+    public Text scoreText;
+    public Text coinsText;
+    public GameObject gameOverPanel;
+    public Text finalScoreText;
+    public Text finalCoinsText;
+
+    // -------------------------
+    // === Audio ===
+    // -------------------------
+    [Header("Audio (optional)")]
+    public AudioSource musicSource;
+    public AudioSource sfxSource;
+    public AudioClip bgmClip;
+    public AudioClip coinClip;
+    public AudioClip jumpClip;
+    public AudioClip slideClip;
+    public AudioClip hitClip;
+    public AudioClip gameOverClip;
+
+    // -------------------------
+    // === Camera ===
+    // -------------------------
+    [Header("Camera")]
+    public Camera mainCamera;
+    public Vector3 cameraOffset = new Vector3(0f, 4f, -6f);
+    public float cameraSmooth = 6f;
+
+    // -------------------------
+    // === Internal state ===
+    // -------------------------
+    private int desiredLane = 1; // 0 left,1 middle,2 right
+    private float verticalVelocity = 0f;
+    private bool sliding = false;
+    private float slideTimer = 0f;
+    private Vector3 ccOriginalCenter;
+    private float ccOriginalHeight;
+    private float runtimeSpeed = 0f;
+    private int coinsCollected = 0;
+    private int score = 0;
+    private bool isGameOver = false;
+
+    // swipe runtime vars
+    private Vector2 swipeStart;
+    private bool swipeActive = false;
+
+    // spawning control
+    private Coroutine spawnRoutine;
+
+    // random seed
+    private System.Random rng = new System.Random();
+
+    // -------------------------
+    // === Privacy & Terms ===
+    // -------------------------
+    public const string PRIVACY_POLICY_TEXT = @"Privacy Policy — [Your Game Name]
+Founded by: Zorvstone
+Last updated: [DD Month, YYYY]
+
+1. Introduction
+This Privacy Policy explains what information the game collects and how it is used.
+
+2. Information we collect
+- Device & usage data: non-personal technical data such as device model, OS, gameplay stats, crash reports.
+- In-app purchases: receipts/order IDs for verification via platform.
+- Optional: email if user contacts support.
+
+3. How we use data
+- Improve the game, fix bugs, analyze performance, process purchases.
+
+4. Third-party services
+We may use analytics or ad services (e.g., Unity Analytics, Firebase). Review their policies.
+
+5. Children
+If under required minimum age, ask for parental permission before sharing personal info.
+
+Contact: support@zorvstone.example
+";
+
+    public const string TERMS_TEXT = @"Terms & Conditions — [Your Game Name]
+Effective date: [DD Month, YYYY]
+Developer: Zorvstone
+
+1. Acceptance
+By using the game you accept these Terms.
+
+2. License
+You are granted a limited, non-exclusive license to use the game for personal, non-commercial purposes.
+
+3. Prohibitions
+Do not copy, redistribute, or create derivative works from this game's assets without permission.
+
+4. In-app purchases
+Purchases are processed by the app store and follow their refund policies.
+
+Contact: support@zorvstone.example
+";
+
+    // -------------------------
+    // === Unity callbacks ===
+    // -------------------------
+    void Awake()
+    {
+        // Auto-find references if not assigned
+        if (playerTransform == null && playerController != null)
+            playerTransform = playerController.transform;
+
+        if (playerController == null && playerTransform != null)
+            playerController = playerTransform.GetComponent<CharacterController>();
+
+        if (playerController == null)
+        {
+            // try to find by tag
+            GameObject pl = GameObject.FindGameObjectWithTag("Player");
+            if (pl != null) playerController = pl.GetComponent<CharacterController>();
+            if (pl != null) playerTransform = pl.transform;
+        }
+
+        if (mainCamera == null)
+        {
+            if (Camera.main != null) mainCamera = Camera.main;
+        }
+
+        if (spawnRoot == null && playerTransform != null)
+            spawnRoot = playerTransform;
+
+        // save CharacterController dimension for slide restore
+        if (playerController != null)
+        {
+            ccOriginalCenter = playerController.center;
+            ccOriginalHeight = playerController.height;
+        }
+
+        // setup audio sources if missing
+        if (musicSource == null)
+        {
+            GameObject go = new GameObject("MusicSource");
+            go.transform.parent = transform;
+            musicSource = go.AddComponent<AudioSource>();
+            musicSource.loop = true;
+        }
+        if (sfxSource == null)
+        {
+            GameObject go = new GameObject("SfxSource");
+            go.transform.parent = transform;
+            sfxSource = go.AddComponent<AudioSource>();
+            sfxSource.loop = false;
+        }
+
+        // UI auto-create if not provided (minimal)
+        if (uiCanvas == null || scoreText == null || coinsText == null)
+            CreateSimpleUIIfMissing();
+
+        // set music if provided
+        if (bgmClip != null && musicSource != null)
+        {
+            musicSource.clip = bgmClip;
+            musicSource.Play();
+        }
+    }
+
+    void Start()
+    {
+        runtimeSpeed = forwardSpeed;
+        spawnRoutine = StartCoroutine(SpawnLoop());
+    }
+
+    void Update()
+    {
+        if (isGameOver)
+        {
+            // allow restart
+            if (Input.GetKeyDown(KeyCode.R))
+                UnityEngine.SceneManagement.SceneManager.LoadScene(UnityEngine.SceneManagement.SceneManager.GetActiveScene().buildIndex);
+            return;
+        }
+
+        // speed ramp up over time (simple)
+        runtimeSpeed += (speedIncreasePerMinute / 60f) * Time.deltaTime;
+
+        HandleInput();
+        HandleMovement();
+        UpdateUI();
+        UpdateCamera();
+    }
+
+    void OnDisable()
+    {
+        if (spawnRoutine != null)
+            StopCoroutine(spawnRoutine);
+    }
+
+    // -------------------------
+    // === Input & movement ===
+    // -------------------------
+    void HandleInput()
+    {
+        // Keyboard (testing)
+        if (Input.GetKeyDown(KeyCode.LeftArrow))
+            ChangeLane(-1);
+        if (Input.GetKeyDown(KeyCode.RightArrow))
+            ChangeLane(1);
+        if (Input.GetKeyDown(KeyCode.UpArrow))
+            TryJump();
+        if (Input.GetKeyDown(KeyCode.DownArrow))
+            TrySlide();
+
+        // Mouse / Touch swipe
+#if UNITY_EDITOR || UNITY_STANDALONE
+        if (Input.GetMouseButtonDown(0))
+        {
+            swipeStart = Input.mousePosition;
+            swipeActive = true;
+        }
+        if (Input.GetMouseButtonUp(0) && swipeActive)
+        {
+            Vector2 end = (Vector2)Input.mousePosition;
+            DetectSwipe(swipeStart, end);
+            swipeActive = false;
+        }
+#else
+        if (Input.touchCount > 0)
+        {
+            Touch t = Input.GetTouch(0);
+            if (t.phase == TouchPhase.Began)
+            {
+                swipeStart = t.position;
+                swipeActive = true;
+            }
+            else if (t.phase == TouchPhase.Ended && swipeActive)
+            {
+                DetectSwipe(swipeStart, t.position);
+                swipeActive = false;
+            }
+        }
+#endif
+    }
+
+    void DetectSwipe(Vector2 start, Vector2 end)
+    {
+        Vector2 delta = end - start;
+        if (delta.magnitude < minSwipeDistPixels) return;
+
+        if (Mathf.Abs(delta.x) > Mathf.Abs(delta.y))
+        {
+            if (delta.x > 0) ChangeLane(1);
+            else ChangeLane(-1);
+        }
+        else
+        {
+            if (delta.y > 0) TryJump();
+            else TrySlide();
+        }
+    }
+
+    void ChangeLane(int dir)
+    {
+        desiredLane += dir;
+        desiredLane = Mathf.Clamp(desiredLane, 0, 2);
+    }
+
+    void TryJump()
+    {
+        if (playerController == null) return;
+        if (playerController.isGrounded)
+        {
+            verticalVelocity = jumpForce;
+            PlaySfx(jumpClip);
+        }
+    }
+
+    void TrySlide()
+    {
+        if (playerController == null) return;
+        if (playerController.isGrounded && !sliding)
+        {
+            sliding = true;
+            slideTimer = 0f;
+            playerController.height = ccOriginalHeight * 0.5f;
+            playerController.center = ccOriginalCenter - new Vector3(0, ccOriginalHeight * 0.25f, 0);
+            PlaySfx(slideClip);
+        }
+    }
+
+    void HandleMovement()
+    {
+        if (playerController == null) return;
+
+        // forward
+        Vector3 move = Vector3.forward * runtimeSpeed;
+
+        // lane position
+        Vector3 targetPos = playerTransform.position.z * Vector3.forward;
+        if (desiredLane == 0) targetPos += Vector3.left * laneDistance;
+        else if (desiredLane == 2) targetPos += Vector3.right * laneDistance;
+
+        Vector3 diff = targetPos - playerTransform.position;
+        move.x = diff.x * laneChangeSpeed;
+
+        // vertical (gravity & jump)
+        if (playerController.isGrounded)
+        {
+            if (verticalVelocity < 0) verticalVelocity = -1f; // keep grounded
+        }
+        verticalVelocity += gravity * Time.deltaTime;
+        move.y = verticalVelocity;
+
+        // slide handling
+        if (sliding)
+        {
+            slideTimer += Time.deltaTime;
+            if (slideTimer >= slideDuration)
+            {
+                sliding = false;
+                playerController.height = ccOriginalHeight;
+                playerController.center = ccOriginalCenter;
+            }
+        }
+
+        playerController.Move(move * Time.deltaTime);
+    }
+
+    // -------------------------
+    // === Spawning ===
+    // -------------------------
+    IEnumerator SpawnLoop()
+    {
+        while (!isGameOver)
+        {
+            SpawnOne();
+            float jitter = Mathf.Max(0.4f, spawnInterval * (0.8f + (float)rng.NextDouble() * 0.4f));
+            yield return new WaitForSeconds(jitter);
+        }
+    }
+
+    void SpawnOne()
+    {
+        if (spawnRoot == null || playerTransform == null) return;
+
+        int lane = rng.Next(0, 3);
+        Vector3 spawnPos = spawnRoot.position + Vector3.forward * spawnDistanceAhead;
+        if (lane == 0) spawnPos += Vector3.left * laneDistance;
+        else if (lane == 2) spawnPos += Vector3.right * laneDistance;
+
+        float r = (float)rng.NextDouble();
+        if (r < 0.62f) // obstacle
+        {
+            GameObject obs = null;
+            if (obstaclePrefab != null) obs = Instantiate(obstaclePrefab, spawnPos, Quaternion.identity);
+            else obs = CreatePrimitiveObstacle(spawnPos);
+
+            // attach obstacle behaviour
+            ObstacleBehaviour ob = obs.GetComponent<ObstacleBehaviour>();
+            if (ob == null) ob = obs.AddComponent<ObstacleBehaviour>();
+            ob.Initialize(this);
+        }
+        else // coin
+        {
+            GameObject coin = null;
+            if (coinPrefab != null) coin = Instantiate(coinPrefab, spawnPos + Vector3.up * 1f, Quaternion.identity);
+            else coin = CreatePrimitiveCoin(spawnPos + Vector3.up * 1f);
+
+            CoinBehaviour cb = coin.GetComponent<CoinBehaviour>();
+            if (cb == null) cb = coin.AddComponent<CoinBehaviour>();
+            cb.Initialize(this);
+        }
+    }
+
+    GameObject CreatePrimitiveObstacle(Vector3 pos)
+    {
+        GameObject go = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        go.transform.position = pos;
+        go.transform.localScale = new Vector3(1.4f, 1.8f, 1.4f);
+        go.name = "Obstacle_Prim";
+        // add collider & rigidbody to interact
+        Collider col = go.GetComponent<Collider>();
+        col.isTrigger = false;
+        Rigidbody rb = go.AddComponent<Rigidbody>();
+        rb.useGravity = false;
+        rb.isKinematic = true;
+        return go;
+    }
+
+    GameObject CreatePrimitiveCoin(Vector3 pos)
+    {
+        GameObject go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+        go.transform.position = pos;
+        go.transform.localScale = Vector3.one * 0.6f;
+        go.name = "Coin_Prim";
+        Collider col = go.GetComponent<Collider>();
+        col.isTrigger = true;
+        return go;
+    }
+
+    // -------------------------
+    // === UI & camera ===
+    // -------------------------
+    void UpdateUI()
+    {
+        if (scoreText != null)
+            scoreText.text = "Score: " + score;
+        if (coinsText != null)
+            coinsText.text = "Coins: " + coinsCollected;
+
+        // compute score as distance+coins bonus
+        if (playerTransform != null && !isGameOver)
+        {
+            score = Mathf.FloorToInt(playerTransform.position.z) + coinsCollected * 10;
+        }
+    }
+
+    void UpdateCamera()
+    {
+        if (mainCamera == null || playerTransform == null) return;
+        Vector3 desired = playerTransform.position + cameraOffset;
+        mainCamera.transform.position = Vector3.Lerp(mainCamera.transform.position, desired, cameraSmooth * Time.deltaTime);
+        mainCamera.transform.LookAt(playerTransform.position + Vector3.up * 1.5f);
+    }
+
+    // -------------------------
+    // === Game state ===
+    // -------------------------
+    public void AddCoinFromPickup(int value)
+    {
+        coinsCollected += value;
+        PlaySfx(coinClip);
+    }
+
+    public void OnPlayerHit()
+    {
+        if (isGameOver) return;
+        isGameOver = true;
+        PlaySfx(hitClip);
+        PlaySfx(gameOverClip);
+        // show game over panel if assigned
+        if (gameOverPanel != null) gameOverPanel.SetActive(true);
+        if (finalScoreText != null) finalScoreText.text = "Score: " + score;
+        if (finalCoinsText != null) finalCoinsText.text = "Coins: " + coinsCollected;
+    }
+
+    // -------------------------
+    // === Utilities ===
+    // -------------------------
+    void PlaySfx(AudioClip clip)
+    {
+        if (clip != null && sfxSource != null)
+            sfxSource.PlayOneShot(clip);
+    }
+
+    // Write privacy/terms files to persistent path (optional utility — call from editor or runtime)
+    public void SavePolicyFiles()
+    {
+        string path = Application.persistentDataPath;
+        try
+        {
+            File.WriteAllText(Path.Combine(path, "PrivacyPolicy.txt"), PRIVACY_POLICY_TEXT);
+            File.WriteAllText(Path.Combine(path, "TermsAndConditions.txt"), TERMS_TEXT);
+            Debug.Log("Policies saved to: " + path);
+        }
+        catch (System.Exception e)
+        {
+            Debug.LogWarning("Failed to save policy files: " + e.Message);
+        }
+    }
+
+    // -------------------------
+    // === Inner helper classes ===
+    // -------------------------
+}
+
+// coin behavior (in same file)
+public class CoinBehaviour : MonoBehaviour
+{
+    public int value = 1;
+    private ZorvstoneRunner root;
+    private float rotateSpeed = 160f;
+    private float floatSpeed = 2f;
+    private Vector3 startPos;
+
+    public void Initialize(ZorvstoneRunner rootRef)
+    {
+        root = rootRef;
+        startPos = transform.position;
+        // ensure collider set to trigger
+        Collider c = GetComponent<Collider>();
+        if (c != null) c.isTrigger = true;
+        gameObject.layer = LayerMask.NameToLayer("Default");
+    }
+
+    void Update()
+    {
+        transform.Rotate(Vector3.up, rotateSpeed * Time.deltaTime, Space.World);
+        transform.position = startPos + Vector3.up * (Mathf.Sin(Time.time * floatSpeed) * 0.25f);
+    }
+
+    void OnTriggerEnter(Collider other)
+    {
+        if (other.CompareTag("Player"))
+        {
+            root?.AddCoinFromPickup(value);
+            Destroy(gameObject);
+        }
+    }
+}
+
+// obstacle behaviour (in same file)
+public class ObstacleBehaviour : MonoBehaviour
+{
+    private ZorvstoneRunner root;
+    // optional simple move
+    public float moveSpeed = 0f;
+
+    public void Initialize(ZorvstoneRunner rootRef)
+    {
+        root = rootRef;
+        // ensure collider exists
+        Collider c = GetComponent<Collider>();
+        if (c == null) gameObject.AddComponent<BoxCollider>();
+        // if collider is trigger, switch to non-trigger for collisions
+        if (c != null) c.isTrigger = false;
+
+        // make sure there is a Rigidbody kinematic so CharacterController collides
+        if (GetComponent<Rigidbody>() == null)
+        {
+            Rigidbody rb = gameObject.AddComponent<Rigidbody>();
+            rb.useGravity = false;
+            rb.isKinematic = true;
+        }
+    }
+
+    void Update()
+    {
+        if (moveSpeed != 0f)
+            transform.Translate(Vector3.forward * moveSpeed * Time.deltaTime);
+    }
+
+    void OnCollisionEnter(Collision collision)
+    {
+        if (collision.collider.CompareTag("Player"))
+        {
+            root?.OnPlayerHit();
+        }
+    }
+}
